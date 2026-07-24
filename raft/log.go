@@ -56,7 +56,44 @@ type RaftLog struct {
 // to the state that it just commits and applies the latest snapshot.
 func newLog(storage Storage) *RaftLog {
 	// Your Code Here (2A).
-	return nil
+	firstIndex, err := storage.FirstIndex()
+	if err != nil {
+		panic(err)
+	}
+	lastIndex, err := storage.LastIndex()
+	if err != nil {
+		panic(err)
+	}
+	hs, _, err := storage.InitialState()
+	if err != nil {
+		panic(err)
+	}
+
+	log := &RaftLog{
+		storage:   storage,
+		committed: hs.Commit,
+		applied:   firstIndex - 1,
+		stabled:   lastIndex,
+	}
+
+	if lastIndex >= firstIndex {
+		entries, err := storage.Entries(firstIndex, lastIndex+1)
+		if err != nil {
+			panic(err)
+		}
+		log.entries = entries
+	}
+
+	if len(log.entries) == 0 {
+		dummyIndex := firstIndex - 1
+		term, err := storage.Term(dummyIndex)
+		if err != nil {
+			term = 0
+		}
+		log.entries = []pb.Entry{{Index: dummyIndex, Term: term}}
+	}
+
+	return log
 }
 
 // We need to compact the log entries in some point of time like
@@ -71,29 +108,60 @@ func (l *RaftLog) maybeCompact() {
 // note, this is one of the test stub functions you need to implement.
 func (l *RaftLog) allEntries() []pb.Entry {
 	// Your Code Here (2A).
-	return nil
+	if len(l.entries) <= 1 {
+		return nil
+	}
+	return l.entries[1:]
 }
 
 // unstableEntries return all the unstable entries
 func (l *RaftLog) unstableEntries() []pb.Entry {
 	// Your Code Here (2A).
-	return nil
+	if len(l.entries) <= 1 {
+		return nil
+	}
+	firstIdx := l.entries[0].Index
+	offset := l.stabled + 1 - firstIdx
+	if offset >= uint64(len(l.entries)) {
+		return nil
+	}
+	return l.entries[offset:]
 }
 
 // nextEnts returns all the committed but not applied entries
 func (l *RaftLog) nextEnts() (ents []pb.Entry) {
 	// Your Code Here (2A).
-	return nil
+	if len(l.entries) <= 1 {
+		return nil
+	}
+	firstIdx := l.entries[0].Index
+	offset := l.applied + 1 - firstIdx
+	limit := l.committed + 1 - firstIdx
+	if offset >= uint64(len(l.entries)) {
+		return nil
+	}
+	if limit > uint64(len(l.entries)) {
+		limit = uint64(len(l.entries))
+	}
+	return l.entries[offset:limit]
 }
 
 // LastIndex return the last index of the log entries
 func (l *RaftLog) LastIndex() uint64 {
 	// Your Code Here (2A).
-	return 0
+	return l.entries[len(l.entries)-1].Index
 }
 
 // Term return the term of the entry in the given index
 func (l *RaftLog) Term(i uint64) (uint64, error) {
 	// Your Code Here (2A).
-	return 0, nil
+	dummyIndex := l.entries[0].Index
+	if i < dummyIndex {
+		return 0, ErrCompacted
+	}
+	offset := i - dummyIndex
+	if offset >= uint64(len(l.entries)) {
+		return 0, ErrUnavailable
+	}
+	return l.entries[offset].Term, nil
 }

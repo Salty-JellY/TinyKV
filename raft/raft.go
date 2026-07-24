@@ -16,20 +16,21 @@ package raft
 
 import (
 	"errors"
+	"math/rand"
 
 	pb "github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 )
 
-// None is a placeholder node ID used when there is no leader.
+// None 是一个占位节点 ID，用于表示当前没有 Leader。
 const None uint64 = 0
 
-// StateType represents the role of a node in a cluster.
+// StateType 表示节点在集群中的角色。
 type StateType uint64
 
 const (
-	StateFollower StateType = iota
-	StateCandidate
-	StateLeader
+	StateFollower  StateType = iota // 跟随者
+	StateCandidate                  // 候选人
+	StateLeader                     // 领导人
 )
 
 var stmap = [...]string{
@@ -42,42 +43,34 @@ func (st StateType) String() string {
 	return stmap[uint64(st)]
 }
 
-// ErrProposalDropped is returned when the proposal is ignored by some cases,
-// so that the proposer can be notified and fail fast.
+// ErrProposalDropped 表示提案在某些情况下被忽略，提案者可以收到通知并快速失败。
 var ErrProposalDropped = errors.New("raft proposal dropped")
 
-// Config contains the parameters to start a raft.
+// Config 包含启动 Raft 节点所需的参数。
 type Config struct {
-	// ID is the identity of the local raft. ID cannot be 0.
+	// ID 是本节点的唯一标识，不能为 0。
 	ID uint64
 
-	// peers contains the IDs of all nodes (including self) in the raft cluster. It
-	// should only be set when starting a new raft cluster. Restarting raft from
-	// previous configuration will panic if peers is set. peer is private and only
-	// used for testing right now.
+	// peers 包含集群中所有节点（包括自己）的 ID 列表。
+	// 仅在启动全新 Raft 集群时设置。从旧配置重启时如果设置了 peers 会 panic。
+	// peers 是私有字段，目前仅用于测试。
 	peers []uint64
 
-	// ElectionTick is the number of Node.Tick invocations that must pass between
-	// elections. That is, if a follower does not receive any message from the
-	// leader of current term before ElectionTick has elapsed, it will become
-	// candidate and start an election. ElectionTick must be greater than
-	// HeartbeatTick. We suggest ElectionTick = 10 * HeartbeatTick to avoid
-	// unnecessary leader switching.
+	// ElectionTick 是两次选举之间必须经过的 Tick 调用次数。
+	// 即：若 Follower 在 ElectionTick 次 Tick 内没有收到当前任期 Leader 的任何消息，
+	// 它将变为 Candidate 并发起选举。
+	// ElectionTick 必须大于 HeartbeatTick，建议设为 HeartbeatTick 的 10 倍以避免不必要的 Leader 切换。
 	ElectionTick int
-	// HeartbeatTick is the number of Node.Tick invocations that must pass between
-	// heartbeats. That is, a leader sends heartbeat messages to maintain its
-	// leadership every HeartbeatTick ticks.
+	// HeartbeatTick 是两次心跳之间必须经过的 Tick 调用次数。
+	// Leader 每隔 HeartbeatTick 次 Tick 发送一次心跳消息以维持其领导地位。
 	HeartbeatTick int
 
-	// Storage is the storage for raft. raft generates entries and states to be
-	// stored in storage. raft reads the persisted entries and states out of
-	// Storage when it needs. raft reads out the previous state and configuration
-	// out of storage when restarting.
+	// Storage 是 Raft 的存储接口。Raft 将生成的日志条目和状态写入 Storage，
+	// 在需要时从 Storage 读取已持久化的条目和状态。重启时从 Storage 恢复之前的状态和配置。
 	Storage Storage
-	// Applied is the last applied index. It should only be set when restarting
-	// raft. raft will not return entries to the application smaller or equal to
-	// Applied. If Applied is unset when restarting, raft might return previous
-	// applied entries. This is a very application dependent configuration.
+	// Applied 是最后已应用的日志索引。仅在重启 Raft 时设置。
+	// Raft 不会向应用层返回索引小于等于 Applied 的条目。
+	// 若重启时未设置 Applied，Raft 可能返回之前已应用过的条目。
 	Applied uint64
 }
 
@@ -101,126 +94,529 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// Progress represents a follower’s progress in the view of the leader. Leader maintains
-// progresses of all followers, and sends entries to the follower based on its progress.
+// Progress 表示 Leader 视角下某个 Follower 的复制进度。
+// Leader 维护所有 Follower 的进度信息，并根据其进度向各 Follower 发送日志条目。
 type Progress struct {
-	Match, Next uint64
+	Match, Next uint64 // Match: 已知已复制到该 Follower 的最高日志索引; Next: 下一个要发送给该 Follower 的日志索引
 }
 
 type Raft struct {
 	id uint64
 
-	Term uint64
-	Vote uint64
+	Term uint64 // 当前任期号（持久化状态）
+	Vote uint64 // 当前任期内投票给了谁（持久化状态）
 
-	// the log
+	// 日志管理器
 	RaftLog *RaftLog
 
-	// log replication progress of each peers
+	// 各 Peer 的日志复制进度（仅 Leader 使用）
 	Prs map[uint64]*Progress
 
-	// this peer's role
+	// 当前节点的角色：Follower / Candidate / Leader
 	State StateType
 
-	// votes records
+	// 本轮选举中收到的投票记录
 	votes map[uint64]bool
 
-	// msgs need to send
+	// 待发送的消息队列
 	msgs []pb.Message
 
-	// the leader id
+	// 当前 Leader 的 ID
 	Lead uint64
 
-	// heartbeat interval, should send
+	// 心跳间隔（Tick 次数）
 	heartbeatTimeout int
-	// baseline of election interval
+	// 选举超时基准（Tick 次数）
 	electionTimeout int
-	// number of ticks since it reached last heartbeatTimeout.
-	// only leader keeps heartbeatElapsed.
+	// 随机化后的选举超时（Tick 次数），范围 [electionTimeout, 2*electionTimeout)
+	randomizedElectionTimeout int
+	// 自上次心跳超时以来经过的 Tick 数（仅 Leader 维护）
 	heartbeatElapsed int
-	// Ticks since it reached last electionTimeout when it is leader or candidate.
-	// Number of ticks since it reached last electionTimeout or received a
-	// valid message from current leader when it is a follower.
+	// 当节点为 Leader 或 Candidate 时：自上次选举超时以来经过的 Tick 数
+	// 当节点为 Follower 时：自上次选举超时或收到当前 Leader 有效消息以来经过的 Tick 数
 	electionElapsed int
 
-	// leadTransferee is id of the leader transfer target when its value is not zero.
-	// Follow the procedure defined in section 3.10 of Raft phd thesis.
+	// leadTransferee 是 Leader 转移的目标节点 ID（非零时表示正在进行 Leader 转移）。
+	// 遵循 Raft 博士论文第 3.10 节定义的流程。
 	// (https://web.stanford.edu/~ouster/cgi-bin/papers/OngaroPhD.pdf)
-	// (Used in 3A leader transfer)
+	// (在 3A 中实现 Leader 转移时使用)
 	leadTransferee uint64
 
-	// Only one conf change may be pending (in the log, but not yet
-	// applied) at a time. This is enforced via PendingConfIndex, which
-	// is set to a value >= the log index of the latest pending
-	// configuration change (if any). Config changes are only allowed to
-	// be proposed if the leader's applied index is greater than this
-	// value.
-	// (Used in 3A conf change)
+	// 同一时间最多只能有一个配置变更处于 pending 状态（在日志中但尚未应用）。
+	// PendingConfIndex 用于强制执行此限制，其值 >= 最新待处理配置变更的日志索引。
+	// 只有当 Leader 的 applied index 大于此值时，才允许提议新的配置变更。
+	// (在 3A 中实现 Conf Change 时使用)
 	PendingConfIndex uint64
 }
 
-// newRaft return a raft peer with the given config
+// newRaft 根据给定配置创建一个 Raft 节点。
 func newRaft(c *Config) *Raft {
 	if err := c.validate(); err != nil {
 		panic(err.Error())
 	}
 	// Your Code Here (2A).
-	return nil
+	raftlog := newLog(c.Storage)
+	hs, cs, err := c.Storage.InitialState()
+	if err != nil {
+		panic(err)
+	}
+
+	r := &Raft{
+		id:               c.ID,
+		RaftLog:          raftlog,
+		heartbeatTimeout: c.HeartbeatTick,
+		electionTimeout:  c.ElectionTick,
+		votes:            make(map[uint64]bool),
+		Prs:              make(map[uint64]*Progress),
+		msgs:             make([]pb.Message, 0),
+		Lead:             None,
+	}
+
+	var peers []uint64
+	if len(c.peers) > 0 {
+		peers = c.peers
+	} else {
+		peers = cs.Nodes
+	}
+	for _, p := range peers {
+		r.Prs[p] = &Progress{}
+	}
+
+	r.Term = hs.Term
+	r.Vote = hs.Vote
+	if c.Applied > 0 {
+		r.RaftLog.applied = c.Applied
+	}
+
+	r.State = StateFollower
+	r.resetElectionTimeout()
+
+	return r
 }
 
-// sendAppend sends an append RPC with new entries (if any) and the
-// current commit index to the given peer. Returns true if a message was sent.
+// resetElectionTimeout 重置选举计时器并随机化选举超时。
+// 每次调用都重新随机化，范围 [electionTimeout, 2*electionTimeout)，
+// 防止多个节点同时超时导致选票瓜分。
+func (r *Raft) resetElectionTimeout() {
+	r.electionElapsed = 0
+	r.randomizedElectionTimeout = r.electionTimeout + rand.Intn(r.electionTimeout)
+}
+
+// sendAppend 向指定 Peer 发送追加日志 RPC，包含新条目（如果有）和当前 commit index。
+// 返回 true 表示实际发送了消息。
 func (r *Raft) sendAppend(to uint64) bool {
 	// Your Code Here (2A).
-	return false
+	pr := r.Prs[to]
+	prevLogIndex := pr.Next - 1
+	prevLogTerm, _ := r.RaftLog.Term(prevLogIndex)
+	lastIdx := r.RaftLog.LastIndex()
+	firstIdx := r.RaftLog.entries[0].Index
+
+	entries := make([]*pb.Entry, 0)
+	for idx := pr.Next; idx <= lastIdx; idx++ {
+		offset := idx - firstIdx
+		e := &r.RaftLog.entries[offset]
+		entries = append(entries, &pb.Entry{
+			EntryType: e.EntryType,
+			Term:      e.Term,
+			Index:     e.Index,
+			Data:      e.Data,
+		})
+	}
+
+	r.msgs = append(r.msgs, pb.Message{
+		MsgType: pb.MessageType_MsgAppend,
+		To:      to,
+		From:    r.id,
+		Term:    r.Term,
+		LogTerm: prevLogTerm,
+		Index:   prevLogIndex,
+		Entries: entries,
+		Commit:  r.RaftLog.committed,
+	})
+
+	return len(entries) > 0
 }
 
-// sendHeartbeat sends a heartbeat RPC to the given peer.
+// sendHeartbeat 向指定 Peer 发送心跳 RPC。
 func (r *Raft) sendHeartbeat(to uint64) {
 	// Your Code Here (2A).
+	r.msgs = append(r.msgs, pb.Message{
+		MsgType: pb.MessageType_MsgHeartbeat,
+		To:      to,
+		From:    r.id,
+		Term:    r.Term,
+		Commit:  r.RaftLog.committed,
+	})
 }
 
-// tick advances the internal logical clock by a single tick.
+// tick 将内部逻辑时钟推进一个 Tick。
 func (r *Raft) tick() {
 	// Your Code Here (2A).
+	switch r.State {
+	case StateFollower, StateCandidate:
+		r.electionElapsed++
+		if r.electionElapsed >= r.randomizedElectionTimeout {
+			r.electionElapsed = 0
+			r.Step(pb.Message{MsgType: pb.MessageType_MsgHup})
+		}
+	case StateLeader:
+		r.heartbeatElapsed++
+		if r.heartbeatElapsed >= r.heartbeatTimeout {
+			r.heartbeatElapsed = 0
+			r.Step(pb.Message{MsgType: pb.MessageType_MsgBeat})
+		}
+	}
 }
 
-// becomeFollower transform this peer's state to Follower
+// becomeFollower 将本节点状态切换为 Follower。
 func (r *Raft) becomeFollower(term uint64, lead uint64) {
 	// Your Code Here (2A).
+	r.State = StateFollower
+	r.Term = term
+	r.Lead = lead
+	r.Vote = None
+	r.resetElectionTimeout()
 }
 
-// becomeCandidate transform this peer's state to candidate
+// becomeCandidate 将本节点状态切换为 Candidate。
 func (r *Raft) becomeCandidate() {
 	// Your Code Here (2A).
+	r.State = StateCandidate
+	r.Term++
+	r.Vote = r.id
+	r.votes = map[uint64]bool{r.id: true}
+	r.Lead = None
+	r.resetElectionTimeout()
+
+	// 清空旧消息，发起新一轮选举
+	r.msgs = make([]pb.Message, 0)
+	lastIdx := r.RaftLog.LastIndex()
+	lastTerm, _ := r.RaftLog.Term(lastIdx)
+	for peer := range r.Prs {
+		if peer == r.id {
+			continue
+		}
+		r.msgs = append(r.msgs, pb.Message{
+			MsgType: pb.MessageType_MsgRequestVote,
+			To:      peer,
+			From:    r.id,
+			Term:    r.Term,
+			LogTerm: lastTerm,
+			Index:   lastIdx,
+		})
+	}
+
+	if len(r.Prs) == 1 {
+		r.becomeLeader()
+	}
 }
 
-// becomeLeader transform this peer's state to leader
+// becomeLeader 将本节点状态切换为 Leader。
 func (r *Raft) becomeLeader() {
 	// Your Code Here (2A).
-	// NOTE: Leader should propose a noop entry on its term
+	// 注意：Leader 应在自己的任期上追加一条 noop 条目
+	r.State = StateLeader
+	r.Lead = r.id
+	r.heartbeatElapsed = 0
+
+	lastIdx := r.RaftLog.LastIndex()
+	for peer := range r.Prs {
+		r.Prs[peer].Next = lastIdx + 1
+		r.Prs[peer].Match = 0
+	}
+
+	noop := pb.Entry{
+		EntryType: pb.EntryType_EntryNormal,
+		Term:      r.Term,
+		Index:     lastIdx + 1,
+	}
+	r.RaftLog.entries = append(r.RaftLog.entries, noop)
+	r.Prs[r.id].Next = noop.Index + 1
+	r.Prs[r.id].Match = noop.Index
+
+	for peer := range r.Prs {
+		if peer == r.id {
+			continue
+		}
+		r.sendAppend(peer)
+	}
+
+	if len(r.Prs) == 1 {
+		r.RaftLog.committed = noop.Index
+	}
 }
 
-// Step the entrance of handle message, see `MessageType`
-// on `eraftpb.proto` for what msgs should be handled
+// Step 是消息处理的入口函数。参见 `eraftpb.proto` 中的 `MessageType`
+// 了解需要处理哪些类型的消息。
 func (r *Raft) Step(m pb.Message) error {
 	// Your Code Here (2A).
+	if m.Term > r.Term {
+		r.becomeFollower(m.Term, None)
+	}
+
 	switch r.State {
 	case StateFollower:
+		switch m.MsgType {
+		case pb.MessageType_MsgHup:
+			r.becomeCandidate()
+		case pb.MessageType_MsgAppend:
+			r.handleAppendEntries(m)
+		case pb.MessageType_MsgHeartbeat:
+			r.handleHeartbeat(m)
+		case pb.MessageType_MsgRequestVote:
+			r.handleRequestVote(m)
+		case pb.MessageType_MsgSnapshot:
+			r.handleSnapshot(m)
+		}
 	case StateCandidate:
+		switch m.MsgType {
+		case pb.MessageType_MsgHup:
+			r.becomeCandidate()
+		case pb.MessageType_MsgAppend:
+			r.handleAppendEntries(m)
+		case pb.MessageType_MsgHeartbeat:
+			r.handleHeartbeat(m)
+		case pb.MessageType_MsgRequestVote:
+			r.handleRequestVote(m)
+		case pb.MessageType_MsgRequestVoteResponse:
+			if m.Reject {
+				break
+			}
+			r.votes[m.From] = true
+			granted := 0
+			for _, v := range r.votes {
+				if v {
+					granted++
+				}
+			}
+			if granted > len(r.Prs)/2 {
+				r.becomeLeader()
+			}
+		case pb.MessageType_MsgSnapshot:
+			r.handleSnapshot(m)
+		}
 	case StateLeader:
+		switch m.MsgType {
+		case pb.MessageType_MsgBeat:
+			for peer := range r.Prs {
+				if peer == r.id {
+					continue
+				}
+				r.sendHeartbeat(peer)
+			}
+		case pb.MessageType_MsgPropose:
+			lastIdx := r.RaftLog.LastIndex()
+			for _, ent := range m.Entries {
+				lastIdx++
+				r.RaftLog.entries = append(r.RaftLog.entries, pb.Entry{
+					EntryType: ent.EntryType,
+					Term:      r.Term,
+					Index:     lastIdx,
+					Data:      ent.Data,
+				})
+			}
+			r.Prs[r.id].Match = lastIdx
+			r.Prs[r.id].Next = lastIdx + 1
+			for peer := range r.Prs {
+				if peer == r.id {
+					continue
+				}
+				r.sendAppend(peer)
+			}
+			if len(r.Prs) == 1 {
+				r.RaftLog.committed = lastIdx
+			}
+		case pb.MessageType_MsgAppendResponse:
+			if m.Reject {
+				r.Prs[m.From].Next--
+				r.sendAppend(m.From)
+			} else {
+				if m.Index > r.Prs[m.From].Match {
+					r.Prs[m.From].Match = m.Index
+				}
+				r.Prs[m.From].Next = m.Index + 1
+				for n := r.RaftLog.committed + 1; n <= r.RaftLog.LastIndex(); n++ {
+					term, _ := r.RaftLog.Term(n)
+					if term != r.Term {
+						continue
+					}
+					count := 1
+					for peer := range r.Prs {
+						if peer == r.id {
+							continue
+						}
+						if r.Prs[peer].Match >= n {
+							count++
+						}
+					}
+					if count > len(r.Prs)/2 {
+						r.RaftLog.committed = n
+					}
+				}
+			}
+		case pb.MessageType_MsgHeartbeatResponse:
+		case pb.MessageType_MsgRequestVote:
+			r.handleRequestVote(m)
+		case pb.MessageType_MsgSnapshot:
+			r.handleSnapshot(m)
+		}
 	}
 	return nil
 }
 
-// handleAppendEntries handle AppendEntries RPC request
-func (r *Raft) handleAppendEntries(m pb.Message) {
-	// Your Code Here (2A).
+// handleRequestVote 处理投票请求。
+func (r *Raft) handleRequestVote(m pb.Message) {
+	if m.Term < r.Term {
+		r.msgs = append(r.msgs, pb.Message{
+			MsgType: pb.MessageType_MsgRequestVoteResponse,
+			To:      m.From,
+			From:    r.id,
+			Term:    r.Term,
+			Reject:  true,
+		})
+		return
+	}
+	if r.Vote != None && r.Vote != m.From {
+		r.msgs = append(r.msgs, pb.Message{
+			MsgType: pb.MessageType_MsgRequestVoteResponse,
+			To:      m.From,
+			From:    r.id,
+			Term:    r.Term,
+			Reject:  true,
+		})
+		return
+	}
+	lastIdx := r.RaftLog.LastIndex()
+	lastTerm, _ := r.RaftLog.Term(lastIdx)
+	if m.LogTerm < lastTerm || (m.LogTerm == lastTerm && m.Index < lastIdx) {
+		r.msgs = append(r.msgs, pb.Message{
+			MsgType: pb.MessageType_MsgRequestVoteResponse,
+			To:      m.From,
+			From:    r.id,
+			Term:    r.Term,
+			Reject:  true,
+		})
+		return
+	}
+	r.Vote = m.From
+	r.electionElapsed = 0
+	r.msgs = append(r.msgs, pb.Message{
+		MsgType: pb.MessageType_MsgRequestVoteResponse,
+		To:      m.From,
+		From:    r.id,
+		Term:    r.Term,
+		Reject:  false,
+	})
 }
 
-// handleHeartbeat handle Heartbeat RPC request
+// handleAppendEntries 处理追加日志 RPC 请求。
+func (r *Raft) handleAppendEntries(m pb.Message) {
+	// Your Code Here (2A).
+	if m.Term < r.Term {
+		r.msgs = append(r.msgs, pb.Message{
+			MsgType: pb.MessageType_MsgAppendResponse,
+			To:      m.From,
+			From:    r.id,
+			Term:    r.Term,
+			Reject:  true,
+		})
+		return
+	}
+
+	if r.State == StateCandidate {
+		r.becomeFollower(m.Term, m.From)
+	}
+
+	r.electionElapsed = 0
+	r.Lead = m.From
+
+	lastIdx := r.RaftLog.LastIndex()
+	if m.Index > lastIdx {
+		r.msgs = append(r.msgs, pb.Message{
+			MsgType: pb.MessageType_MsgAppendResponse,
+			To:      m.From,
+			From:    r.id,
+			Term:    r.Term,
+			Reject:  true,
+			Index:   lastIdx,
+		})
+		return
+	}
+
+	prevTerm, err := r.RaftLog.Term(m.Index)
+	if err != nil || prevTerm != m.LogTerm {
+		r.msgs = append(r.msgs, pb.Message{
+			MsgType: pb.MessageType_MsgAppendResponse,
+			To:      m.From,
+			From:    r.id,
+			Term:    r.Term,
+			Reject:  true,
+		})
+		return
+	}
+
+	firstIdx := r.RaftLog.entries[0].Index
+	keepIdx := m.Index + 1 - firstIdx
+	if keepIdx < uint64(len(r.RaftLog.entries)) {
+		r.RaftLog.entries = r.RaftLog.entries[:keepIdx]
+	}
+
+	for _, ent := range m.Entries {
+		r.RaftLog.entries = append(r.RaftLog.entries, pb.Entry{
+			EntryType: ent.EntryType,
+			Term:      ent.Term,
+			Index:     ent.Index,
+			Data:      ent.Data,
+		})
+	}
+
+	if m.Commit > r.RaftLog.committed {
+		lastNewEntry := m.Index + uint64(len(m.Entries))
+		r.RaftLog.committed = min(m.Commit, lastNewEntry)
+	}
+
+	r.msgs = append(r.msgs, pb.Message{
+		MsgType: pb.MessageType_MsgAppendResponse,
+		To:      m.From,
+		From:    r.id,
+		Term:    r.Term,
+		Index:   r.RaftLog.LastIndex(),
+		Reject:  false,
+	})
+}
+
+// handleHeartbeat 处理心跳 RPC 请求。
 func (r *Raft) handleHeartbeat(m pb.Message) {
 	// Your Code Here (2A).
+	if m.Term < r.Term {
+		r.msgs = append(r.msgs, pb.Message{
+			MsgType: pb.MessageType_MsgHeartbeatResponse,
+			To:      m.From,
+			From:    r.id,
+			Term:    r.Term,
+			Reject:  true,
+		})
+		return
+	}
+
+	if r.State == StateCandidate {
+		r.becomeFollower(m.Term, m.From)
+	}
+
+	r.electionElapsed = 0
+	r.Lead = m.From
+
+	if m.Commit > r.RaftLog.committed {
+		r.RaftLog.committed = m.Commit
+	}
+
+	r.msgs = append(r.msgs, pb.Message{
+		MsgType: pb.MessageType_MsgHeartbeatResponse,
+		To:      m.From,
+		From:    r.id,
+		Term:    r.Term,
+	})
 }
 
 // handleSnapshot handle Snapshot RPC request
