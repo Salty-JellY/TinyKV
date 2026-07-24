@@ -84,13 +84,14 @@ func newLog(storage Storage) *RaftLog {
 		log.entries = entries
 	}
 
-	if len(log.entries) == 0 {
-		dummyIndex := firstIndex - 1
-		term, err := storage.Term(dummyIndex)
-		if err != nil {
-			term = 0
-		}
-		log.entries = []pb.Entry{{Index: dummyIndex, Term: term}}
+	// 确保 entries[0] 始终是哨兵条目（索引为 firstIndex-1）
+	sentinelIndex := firstIndex - 1
+	sentinelTerm, err := storage.Term(sentinelIndex)
+	if err != nil {
+		sentinelTerm = 0
+	}
+	if len(log.entries) == 0 || log.entries[0].Index != sentinelIndex {
+		log.entries = append([]pb.Entry{{Index: sentinelIndex, Term: sentinelTerm}}, log.entries...)
 	}
 
 	return log
@@ -109,7 +110,7 @@ func (l *RaftLog) maybeCompact() {
 func (l *RaftLog) allEntries() []pb.Entry {
 	// Your Code Here (2A).
 	if len(l.entries) <= 1 {
-		return nil
+		return []pb.Entry{}
 	}
 	return l.entries[1:]
 }
@@ -118,12 +119,12 @@ func (l *RaftLog) allEntries() []pb.Entry {
 func (l *RaftLog) unstableEntries() []pb.Entry {
 	// Your Code Here (2A).
 	if len(l.entries) <= 1 {
-		return nil
+		return []pb.Entry{}
 	}
 	firstIdx := l.entries[0].Index
 	offset := l.stabled + 1 - firstIdx
 	if offset >= uint64(len(l.entries)) {
-		return nil
+		return []pb.Entry{}
 	}
 	return l.entries[offset:]
 }
@@ -132,13 +133,13 @@ func (l *RaftLog) unstableEntries() []pb.Entry {
 func (l *RaftLog) nextEnts() (ents []pb.Entry) {
 	// Your Code Here (2A).
 	if len(l.entries) <= 1 {
-		return nil
+		return []pb.Entry{}
 	}
 	firstIdx := l.entries[0].Index
 	offset := l.applied + 1 - firstIdx
 	limit := l.committed + 1 - firstIdx
 	if offset >= uint64(len(l.entries)) {
-		return nil
+		return []pb.Entry{}
 	}
 	if limit > uint64(len(l.entries)) {
 		limit = uint64(len(l.entries))

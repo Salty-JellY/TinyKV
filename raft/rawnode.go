@@ -70,12 +70,20 @@ type Ready struct {
 type RawNode struct {
 	Raft *Raft
 	// Your Data Here (2A).
+	prevSoftState *SoftState
+	prevHardState pb.HardState
 }
 
 // NewRawNode returns a new RawNode given configuration and a list of raft peers.
 func NewRawNode(config *Config) (*RawNode, error) {
 	// Your Code Here (2A).
-	return nil, nil
+	r := newRaft(config)
+	rn := &RawNode{
+		Raft:          r,
+		prevSoftState: &SoftState{Lead: r.Lead, RaftState: r.State},
+		prevHardState: pb.HardState{Term: r.Term, Vote: r.Vote, Commit: r.RaftLog.committed},
+	}
+	return rn, nil
 }
 
 // Tick advances the internal logical clock by a single tick.
@@ -143,12 +151,55 @@ func (rn *RawNode) Step(m pb.Message) error {
 // Ready returns the current point-in-time state of this RawNode.
 func (rn *RawNode) Ready() Ready {
 	// Your Code Here (2A).
-	return Ready{}
+	rd := Ready{
+		Entries:          rn.Raft.RaftLog.unstableEntries(),
+		CommittedEntries: rn.Raft.RaftLog.nextEnts(),
+		Messages:         rn.Raft.msgs,
+	}
+
+	// 检查软状态是否发生变化（Leader 或角色改变）
+	ss := &SoftState{Lead: rn.Raft.Lead, RaftState: rn.Raft.State}
+	if rn.prevSoftState == nil || ss.Lead != rn.prevSoftState.Lead || ss.RaftState != rn.prevSoftState.RaftState {
+		rd.SoftState = ss
+	}
+
+	// 检查硬状态是否发生变化（Term、Vote、Commit 改变）
+	hs := pb.HardState{Term: rn.Raft.Term, Vote: rn.Raft.Vote, Commit: rn.Raft.RaftLog.committed}
+	if !isHardStateEqual(hs, rn.prevHardState) {
+		rd.HardState = hs
+	}
+
+	// 检查是否有待应用的快照
+	if rn.Raft.RaftLog.pendingSnapshot != nil {
+		rd.Snapshot = *rn.Raft.RaftLog.pendingSnapshot
+	}
+
+	return rd
 }
 
 // HasReady called when RawNode user need to check if any Ready pending.
 func (rn *RawNode) HasReady() bool {
 	// Your Code Here (2A).
+	ss := &SoftState{Lead: rn.Raft.Lead, RaftState: rn.Raft.State}
+	if rn.prevSoftState == nil || ss.Lead != rn.prevSoftState.Lead || ss.RaftState != rn.prevSoftState.RaftState {
+		return true
+	}
+	hs := pb.HardState{Term: rn.Raft.Term, Vote: rn.Raft.Vote, Commit: rn.Raft.RaftLog.committed}
+	if !isHardStateEqual(hs, rn.prevHardState) {
+		return true
+	}
+	if len(rn.Raft.RaftLog.unstableEntries()) > 0 {
+		return true
+	}
+	if len(rn.Raft.RaftLog.nextEnts()) > 0 {
+		return true
+	}
+	if rn.Raft.RaftLog.pendingSnapshot != nil {
+		return true
+	}
+	if len(rn.Raft.msgs) > 0 {
+		return true
+	}
 	return false
 }
 
@@ -156,6 +207,29 @@ func (rn *RawNode) HasReady() bool {
 // last Ready results.
 func (rn *RawNode) Advance(rd Ready) {
 	// Your Code Here (2A).
+	// 更新已持久化的日志索引
+	if len(rd.Entries) > 0 {
+		lastIdx := rd.Entries[len(rd.Entries)-1].Index
+		rn.Raft.RaftLog.stabled = lastIdx
+	}
+	// 更新已应用到状态机的日志索引
+	if len(rd.CommittedEntries) > 0 {
+		lastIdx := rd.CommittedEntries[len(rd.CommittedEntries)-1].Index
+		rn.Raft.RaftLog.applied = lastIdx
+	}
+	// 记录本次的软状态和硬状态，用于下次 Ready 时判断变化
+	if rd.SoftState != nil {
+		rn.prevSoftState = rd.SoftState
+	}
+	if !IsEmptyHardState(rd.HardState) {
+		rn.prevHardState = rd.HardState
+	}
+	// 清理已处理的快照
+	if !IsEmptySnap(&rd.Snapshot) {
+		rn.Raft.RaftLog.pendingSnapshot = nil
+	}
+	// 清空已发送的消息
+	rn.Raft.msgs = nil
 }
 
 // GetProgress return the Progress of this node and its peers, if this

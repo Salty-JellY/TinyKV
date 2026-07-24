@@ -288,8 +288,11 @@ func (r *Raft) becomeCandidate() {
 	r.votes = map[uint64]bool{r.id: true}
 	r.Lead = None
 	r.resetElectionTimeout()
+}
 
-	// 清空旧消息，发起新一轮选举
+// campaign 发起选举：调用 becomeCandidate 转变状态并立即向所有其他节点发送投票请求。
+func (r *Raft) campaign() {
+	r.becomeCandidate()
 	r.msgs = make([]pb.Message, 0)
 	lastIdx := r.RaftLog.LastIndex()
 	lastTerm, _ := r.RaftLog.Term(lastIdx)
@@ -359,7 +362,7 @@ func (r *Raft) Step(m pb.Message) error {
 	case StateFollower:
 		switch m.MsgType {
 		case pb.MessageType_MsgHup:
-			r.becomeCandidate()
+			r.campaign()
 		case pb.MessageType_MsgAppend:
 			r.handleAppendEntries(m)
 		case pb.MessageType_MsgHeartbeat:
@@ -372,7 +375,7 @@ func (r *Raft) Step(m pb.Message) error {
 	case StateCandidate:
 		switch m.MsgType {
 		case pb.MessageType_MsgHup:
-			r.becomeCandidate()
+			r.campaign()
 		case pb.MessageType_MsgAppend:
 			r.handleAppendEntries(m)
 		case pb.MessageType_MsgHeartbeat:
@@ -557,23 +560,43 @@ func (r *Raft) handleAppendEntries(m pb.Message) {
 	}
 
 	firstIdx := r.RaftLog.entries[0].Index
-	keepIdx := m.Index + 1 - firstIdx
-	if keepIdx < uint64(len(r.RaftLog.entries)) {
-		r.RaftLog.entries = r.RaftLog.entries[:keepIdx]
-	}
-
-	for _, ent := range m.Entries {
-		r.RaftLog.entries = append(r.RaftLog.entries, pb.Entry{
-			EntryType: ent.EntryType,
-			Term:      ent.Term,
-			Index:     ent.Index,
-			Data:      ent.Data,
-		})
+	lastMatched := m.Index
+	for i, ent := range m.Entries {
+		if ent.Index > r.RaftLog.LastIndex() {
+			for _, e := range m.Entries[i:] {
+				r.RaftLog.entries = append(r.RaftLog.entries, pb.Entry{
+					EntryType: e.EntryType,
+					Term:      e.Term,
+					Index:     e.Index,
+					Data:      e.Data,
+				})
+			}
+			lastMatched = m.Entries[len(m.Entries)-1].Index
+			break
+		}
+		existingTerm, err := r.RaftLog.Term(ent.Index)
+		if err != nil || existingTerm != ent.Term {
+			keepIdx := ent.Index - firstIdx
+			r.RaftLog.entries = r.RaftLog.entries[:keepIdx]
+			if ent.Index-1 < r.RaftLog.stabled {
+				r.RaftLog.stabled = ent.Index - 1
+			}
+			for _, e := range m.Entries[i:] {
+				r.RaftLog.entries = append(r.RaftLog.entries, pb.Entry{
+					EntryType: e.EntryType,
+					Term:      e.Term,
+					Index:     e.Index,
+					Data:      e.Data,
+				})
+			}
+			lastMatched = m.Entries[len(m.Entries)-1].Index
+			break
+		}
+		lastMatched = ent.Index
 	}
 
 	if m.Commit > r.RaftLog.committed {
-		lastNewEntry := m.Index + uint64(len(m.Entries))
-		r.RaftLog.committed = min(m.Commit, lastNewEntry)
+		r.RaftLog.committed = min(m.Commit, lastMatched)
 	}
 
 	r.msgs = append(r.msgs, pb.Message{
