@@ -168,7 +168,7 @@ func newRaft(c *Config) *Raft {
 		electionTimeout:  c.ElectionTick,
 		votes:            make(map[uint64]bool),
 		Prs:              make(map[uint64]*Progress),
-		msgs:             make([]pb.Message, 0),
+		msgs:             nil,
 		Lead:             None,
 	}
 
@@ -241,11 +241,16 @@ func (r *Raft) sendAppend(to uint64) bool {
 // sendHeartbeat 向指定 Peer 发送心跳 RPC。
 func (r *Raft) sendHeartbeat(to uint64) {
 	// Your Code Here (2A).
+	pr := r.Prs[to]
+	prevLogIndex := pr.Next - 1
+	prevLogTerm, _ := r.RaftLog.Term(prevLogIndex)
 	r.msgs = append(r.msgs, pb.Message{
 		MsgType: pb.MessageType_MsgHeartbeat,
 		To:      to,
 		From:    r.id,
 		Term:    r.Term,
+		LogTerm: prevLogTerm,
+		Index:   prevLogIndex,
 		Commit:  r.RaftLog.committed,
 	})
 }
@@ -293,7 +298,7 @@ func (r *Raft) becomeCandidate() {
 // campaign 发起选举：调用 becomeCandidate 转变状态并立即向所有其他节点发送投票请求。
 func (r *Raft) campaign() {
 	r.becomeCandidate()
-	r.msgs = make([]pb.Message, 0)
+	r.msgs = nil
 	lastIdx := r.RaftLog.LastIndex()
 	lastTerm, _ := r.RaftLog.Term(lastIdx)
 	for peer := range r.Prs {
@@ -406,7 +411,7 @@ func (r *Raft) Step(m pb.Message) error {
 				if peer == r.id {
 					continue
 				}
-				r.sendHeartbeat(peer)
+				r.sendAppend(peer)
 			}
 		case pb.MessageType_MsgPropose:
 			lastIdx := r.RaftLog.LastIndex()
@@ -439,6 +444,7 @@ func (r *Raft) Step(m pb.Message) error {
 					r.Prs[m.From].Match = m.Index
 				}
 				r.Prs[m.From].Next = m.Index + 1
+				oldCommitted := r.RaftLog.committed
 				for n := r.RaftLog.committed + 1; n <= r.RaftLog.LastIndex(); n++ {
 					term, _ := r.RaftLog.Term(n)
 					if term != r.Term {
@@ -455,6 +461,14 @@ func (r *Raft) Step(m pb.Message) error {
 					}
 					if count > len(r.Prs)/2 {
 						r.RaftLog.committed = n
+					}
+				}
+				if r.RaftLog.committed > oldCommitted {
+					for peer := range r.Prs {
+						if peer == r.id {
+							continue
+						}
+						r.sendAppend(peer)
 					}
 				}
 			}
@@ -630,8 +644,13 @@ func (r *Raft) handleHeartbeat(m pb.Message) {
 	r.electionElapsed = 0
 	r.Lead = m.From
 
-	if m.Commit > r.RaftLog.committed {
-		r.RaftLog.committed = m.Commit
+	if m.Index <= r.RaftLog.LastIndex() {
+		prevTerm, err := r.RaftLog.Term(m.Index)
+		if err == nil && prevTerm == m.LogTerm {
+			if m.Commit > r.RaftLog.committed {
+				r.RaftLog.committed = min(m.Commit, m.Index+uint64(len(m.Entries)))
+			}
+		}
 	}
 
 	r.msgs = append(r.msgs, pb.Message{
