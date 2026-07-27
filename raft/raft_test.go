@@ -1614,6 +1614,12 @@ func newNetworkWithConfig(configFunc func(*Config), peers ...stateMachine) *netw
 			npeers[id] = sm
 		case *Raft:
 			v.id = id
+			// populate Prs from network peer list
+			for _, peerID := range peerAddrs {
+				if _, ok := v.Prs[peerID]; !ok {
+					v.Prs[peerID] = &Progress{}
+				}
+			}
 			npeers[id] = v
 		case *blackHole:
 			npeers[id] = v

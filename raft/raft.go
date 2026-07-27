@@ -411,7 +411,7 @@ func (r *Raft) Step(m pb.Message) error {
 				if peer == r.id {
 					continue
 				}
-				r.sendAppend(peer)
+				r.sendHeartbeat(peer)
 			}
 		case pb.MessageType_MsgPropose:
 			lastIdx := r.RaftLog.LastIndex()
@@ -473,6 +473,10 @@ func (r *Raft) Step(m pb.Message) error {
 				}
 			}
 		case pb.MessageType_MsgHeartbeatResponse:
+				// 如果 Follower 落后，发送 AppendEntries 补上
+				if pr := r.Prs[m.From]; pr != nil && pr.Match < r.RaftLog.LastIndex() {
+					r.sendAppend(m.From)
+				}
 		case pb.MessageType_MsgRequestVote:
 			r.handleRequestVote(m)
 		case pb.MessageType_MsgSnapshot:
