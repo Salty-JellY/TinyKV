@@ -118,6 +118,9 @@ type Raft struct {
 	// 本轮选举中收到的投票记录
 	votes map[uint64]bool
 
+	// 本轮选举中已响应的节点（包括投赞成和反对的）
+	voteResps map[uint64]bool
+
 	// 待发送的消息队列
 	msgs []pb.Message
 
@@ -291,6 +294,7 @@ func (r *Raft) becomeCandidate() {
 	r.Term++
 	r.Vote = r.id
 	r.votes = map[uint64]bool{r.id: true}
+	r.voteResps = map[uint64]bool{}
 	r.Lead = None
 	r.resetElectionTimeout()
 }
@@ -388,10 +392,10 @@ func (r *Raft) Step(m pb.Message) error {
 		case pb.MessageType_MsgRequestVote:
 			r.handleRequestVote(m)
 		case pb.MessageType_MsgRequestVoteResponse:
-			if m.Reject {
-				break
+			r.voteResps[m.From] = true
+			if !m.Reject {
+				r.votes[m.From] = true
 			}
-			r.votes[m.From] = true
 			granted := 0
 			for _, v := range r.votes {
 				if v {
@@ -400,6 +404,11 @@ func (r *Raft) Step(m pb.Message) error {
 			}
 			if granted > len(r.Prs)/2 {
 				r.becomeLeader()
+				break
+			}
+			// 收到所有 peer 的响应且票数不过半 → 选举失败，退为 Follower
+			if len(r.voteResps) >= len(r.Prs)-1 {
+				r.becomeFollower(r.Term, None)
 			}
 		case pb.MessageType_MsgSnapshot:
 			r.handleSnapshot(m)
