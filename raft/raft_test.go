@@ -24,7 +24,7 @@ import (
 	pb "github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 )
 
-// returns a new MemoryStorage with only ents filled
+// 返回一个只填充了 ents 的新 MemoryStorage
 func newMemoryStorageWithEnts(ents []pb.Entry) *MemoryStorage {
 	return &MemoryStorage{
 		ents:     ents,
@@ -32,9 +32,9 @@ func newMemoryStorageWithEnts(ents []pb.Entry) *MemoryStorage {
 	}
 }
 
-// nextEnts returns the appliable entries and updates the applied index
+// nextEnts 返回可应用的条目并更新 applied index
 func nextEnts(r *Raft, s *MemoryStorage) (ents []pb.Entry) {
-	// Transfer all unstable entries to "stable" storage.
+	// 将所有不稳定条目转移到"稳定"存储中
 	s.Append(r.RaftLog.unstableEntries())
 	r.RaftLog.stabled = r.RaftLog.LastIndex()
 
@@ -60,7 +60,7 @@ func TestProgressLeader2AB(t *testing.T) {
 	r.becomeCandidate()
 	r.becomeLeader()
 
-	// Send proposals to r1. The first 5 entries should be appended to the log.
+	// 向 r1 发送提案。前 5 条条目应被追加到日志中。
 	propMsg := pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgPropose, Entries: []*pb.Entry{{Data: []byte("foo")}}}
 	for i := 0; i < 5; i++ {
 		if pr := r.Prs[r.id]; pr.Match != uint64(i+1) || pr.Next != pr.Match+1 {
@@ -98,9 +98,8 @@ func TestLeaderElection2AA(t *testing.T) {
 	}
 }
 
-// testLeaderCycle verifies that each node in a cluster can campaign
-// and be elected in turn. This ensures that elections work when not
-// starting from a clean slate (as they do in TestLeaderElection)
+// testLeaderCycle 验证集群中的每个节点都能依次竞选并当选。
+// 确保在不从空白状态开始的情况下选举也能正常工作（TestLeaderElection 从空白状态开始）
 func TestLeaderCycle2AA(t *testing.T) {
 	var cfg func(*Config)
 	n := newNetworkWithConfig(cfg, nil, nil, nil)
@@ -121,38 +120,31 @@ func TestLeaderCycle2AA(t *testing.T) {
 	}
 }
 
-// TestLeaderElectionOverwriteNewerLogs tests a scenario in which a
-// newly-elected leader does *not* have the newest (i.e. highest term)
-// log entries, and must overwrite higher-term log entries with
-// lower-term ones.
+// TestLeaderElectionOverwriteNewerLogs 测试以下场景：
+// 新当选的 Leader 拥有的是较旧（term 更低）的日志条目，
+// 必须用较低 term 的条目覆盖较高 term 的条目。
 func TestLeaderElectionOverwriteNewerLogs2AB(t *testing.T) {
 	cfg := func(c *Config) {
 		c.peers = idsBySize(5)
 	}
-	// This network represents the results of the following sequence of
-	// events:
-	// - Node 1 won the election in term 1.
-	// - Node 1 replicated a log entry to node 2 but died before sending
-	//   it to other nodes.
-	// - Node 3 won the second election in term 2.
-	// - Node 3 wrote an entry to its logs but died without sending it
-	//   to any other nodes.
+	// 此网络表示以下事件序列的结果：
+	// - 节点 1 在任期 1 赢得了选举。
+	// - 节点 1 将一条日志条目复制到了节点 2，但在发送给其他节点之前崩溃了。
+	// - 节点 3 在任期 2 赢得了第二次选举。
+	// - 节点 3 向自己的日志写入了一条条目，但在发送给其他节点之前崩溃了。
 	//
-	// At this point, nodes 1, 2, and 3 all have uncommitted entries in
-	// their logs and could win an election at term 3. The winner's log
-	// entry overwrites the losers'. (TestLeaderSyncFollowerLog tests
-	// the case where older log entries are overwritten, so this test
-	// focuses on the case where the newer entries are lost).
+	// 此时，节点 1、2、3 的日志中都有未提交的条目，它们都有可能在任期 3 赢得选举。
+	// 获胜者的日志条目会覆盖失败者的。
+	//（TestLeaderSyncFollowerLog 测试旧日志被覆盖的情况，本测试关注新日志被丢弃的情况）。
 	n := newNetworkWithConfig(cfg,
-		entsWithConfig(cfg, 1, 1),     // Node 1: Won first election
-		entsWithConfig(cfg, 2, 1),     // Node 2: Got logs from node 1
-		entsWithConfig(cfg, 3, 2),     // Node 3: Won second election
-		votedWithConfig(cfg, 4, 3, 2), // Node 4: Voted but didn't get logs
-		votedWithConfig(cfg, 5, 3, 2)) // Node 5: Voted but didn't get logs
+		entsWithConfig(cfg, 1, 1),     // 节点 1：赢得第一次选举
+		entsWithConfig(cfg, 2, 1),     // 节点 2：从节点 1 获取了日志
+		entsWithConfig(cfg, 3, 2),     // 节点 3：赢得第二次选举
+		votedWithConfig(cfg, 4, 3, 2), // 节点 4：投了票但未获取日志
+		votedWithConfig(cfg, 5, 3, 2)) // 节点 5：投了票但未获取日志
 
-	// Node 1 campaigns. The election fails because a quorum of nodes
-	// know about the election that already happened at term 2. Node 1's
-	// term is pushed ahead to 2.
+	// 节点 1 发起竞选。选举失败，因为多数节点知道任期 2 已经发生过选举。
+	// 节点 1 的任期被推到 2。
 	n.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgHup})
 	sm1 := n.peers[1].(*Raft)
 	if sm1.State != StateFollower {
@@ -162,7 +154,7 @@ func TestLeaderElectionOverwriteNewerLogs2AB(t *testing.T) {
 		t.Errorf("term = %d, want 2", sm1.Term)
 	}
 
-	// Node 1 campaigns again with a higher term. This time it succeeds.
+	// 节点 1 使用更高的任期再次竞选。这次成功了。
 	n.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgHup})
 	if sm1.State != StateLeader {
 		t.Errorf("state = %s, want StateLeader", sm1.State)
@@ -171,8 +163,7 @@ func TestLeaderElectionOverwriteNewerLogs2AB(t *testing.T) {
 		t.Errorf("term = %d, want 3", sm1.Term)
 	}
 
-	// Now all nodes agree on a log entry with term 1 at index 1 (and
-	// term 3 at index 2).
+	// 现在所有节点在索引 1 处有一条 term=1 的日志条目（在索引 2 处有一条 term=3 的条目）。
 	for i := range n.peers {
 		sm := n.peers[i].(*Raft)
 		entries := sm.RaftLog.allEntries()
@@ -234,7 +225,7 @@ func TestVoteFromAnyState2AA(t *testing.T) {
 			}
 		}
 
-		// If this was a vote, we reset our state and term.
+		// 如果是投票请求，我们重置状态和任期。
 		if r.State != StateFollower {
 			t.Errorf("%s,%s: state %s, want %s", vt, st, r.State, StateFollower)
 		}
@@ -318,13 +309,12 @@ func TestSingleNodeCommit2AB(t *testing.T) {
 	}
 }
 
-// TestCommitWithoutNewTermEntry tests the entries could be committed
-// when leader changes with noop entry and no new proposal comes in.
+// TestCommitWithoutNewTermEntry 测试当 Leader 变更（追加 noop 条目）且没有新提案时，条目也能被提交。
 func TestCommitWithoutNewTermEntry2AB(t *testing.T) {
 	tt := newNetwork(nil, nil, nil, nil, nil)
 	tt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgHup})
 
-	// 0 cannot reach 2,3,4
+	// 0 无法访问 2,3,4
 	tt.cut(1, 3)
 	tt.cut(1, 4)
 	tt.cut(1, 5)
@@ -337,7 +327,7 @@ func TestCommitWithoutNewTermEntry2AB(t *testing.T) {
 		t.Errorf("committed = %d, want %d", sm.RaftLog.committed, 1)
 	}
 
-	// network recovery
+	// 恢复网络连接
 	tt.recover()
 
 	// elect 2 as the new leader with term 2
@@ -350,14 +340,13 @@ func TestCommitWithoutNewTermEntry2AB(t *testing.T) {
 	}
 }
 
-// TestCommitWithHeartbeat tests leader can send log
-// to follower when it received a heartbeat response
-// which indicate it doesn't have update-to-date log
+// TestCommitWithHeartbeat 测试 Leader 收到心跳响应后
+// 能向日志落后的 Follower 发送日志
 func TestCommitWithHeartbeat2AB(t *testing.T) {
 	tt := newNetwork(nil, nil, nil, nil, nil)
 	tt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgHup})
 
-	// isolate node 5
+	// 隔离节点 5
 	tt.isolate(5)
 	tt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgPropose, Entries: []*pb.Entry{{Data: []byte("some data")}}})
 	tt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgPropose, Entries: []*pb.Entry{{Data: []byte("some data")}}})
@@ -367,10 +356,10 @@ func TestCommitWithHeartbeat2AB(t *testing.T) {
 		t.Errorf("committed = %d, want %d", sm.RaftLog.committed, 1)
 	}
 
-	// network recovery
+	// 恢复网络连接
 	tt.recover()
 
-	// leader broadcast heartbeat
+	// Leader 广播心跳
 	tt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgBeat})
 
 	if sm.RaftLog.committed != 3 {
@@ -389,13 +378,13 @@ func TestDuelingCandidates2AB(t *testing.T) {
 	nt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgHup})
 	nt.send(pb.Message{From: 3, To: 3, MsgType: pb.MessageType_MsgHup})
 
-	// 1 becomes leader since it receives votes from 1 and 2
+	// 节点 1 成为 Leader，因为它收到了来自 1 和 2 的选票
 	sm := nt.peers[1].(*Raft)
 	if sm.State != StateLeader {
 		t.Errorf("state = %s, want %s", sm.State, StateLeader)
 	}
 
-	// 3 stays as candidate since it receives a vote from 3 and a rejection from 2
+	// 节点 3 保持候选人状态，因为它收到了自己的一票和节点 2 的拒绝
 	sm = nt.peers[3].(*Raft)
 	if sm.State != StateCandidate {
 		t.Errorf("state = %s, want %s", sm.State, StateCandidate)
@@ -403,9 +392,8 @@ func TestDuelingCandidates2AB(t *testing.T) {
 
 	nt.recover()
 
-	// candidate 3 now increases its term and tries to vote again
-	// we expect it to disrupt the leader 1 since it has a higher term
-	// 3 will be follower again since both 1 and 2 rejects its vote request since 3 does not have a long enough log
+	// 候选人 3 增加任期再次请求投票。我们期望它因任期更高而打乱 Leader 1。
+	// 节点 3 会再次成为跟随者，因为 1 和 2 都因节点 3 日志不够长而拒绝其投票请求。
 	nt.send(pb.Message{From: 3, To: 3, MsgType: pb.MessageType_MsgHup})
 
 	wlog := newLog(newMemoryStorageWithEnts([]pb.Entry{{}, {Data: nil, Term: 1, Index: 1}}))
@@ -447,15 +435,15 @@ func TestCandidateConcede2AB(t *testing.T) {
 	tt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgHup})
 	tt.send(pb.Message{From: 3, To: 3, MsgType: pb.MessageType_MsgHup})
 
-	// heal the partition
+	// 修复分区
 	tt.recover()
-	// send heartbeat; reset wait
+	// 发送心跳；重置等待
 	tt.send(pb.Message{From: 3, To: 3, MsgType: pb.MessageType_MsgBeat})
 
 	data := []byte("force follower")
-	// send a proposal to 3 to flush out a MessageType_MsgAppend to 1
+	// 向节点 3 发送提案，以触发发送给节点 1 的 AppendEntries
 	tt.send(pb.Message{From: 3, To: 3, MsgType: pb.MessageType_MsgPropose, Entries: []*pb.Entry{{Data: data}}})
-	// send heartbeat; flush out commit
+	// 发送心跳；刷新 commit
 	tt.send(pb.Message{From: 3, To: 3, MsgType: pb.MessageType_MsgBeat})
 
 	a := tt.peers[1].(*Raft)
@@ -917,14 +905,14 @@ func TestHeartbeatUpdateCommit2AB(t *testing.T) {
 		nt := newNetwork(sm1, sm2, sm3)
 		nt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgHup})
 		nt.isolate(1)
-		// propose log to old leader should fail
+		// 向旧 Leader 提案应该失败
 		for i := 0; i < tt.failCnt; i++ {
 			nt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgPropose, Entries: []*pb.Entry{{}}})
 		}
 		if sm1.RaftLog.committed > 1 {
 			t.Fatalf("#%d: unexpected commit: %d", i, sm1.RaftLog.committed)
 		}
-		// propose log to cluster should success
+		// 向集群提案应该成功
 		nt.send(pb.Message{From: 2, To: 2, MsgType: pb.MessageType_MsgHup})
 		for i := 0; i < tt.successCnt; i++ {
 			nt.send(pb.Message{From: 2, To: 2, MsgType: pb.MessageType_MsgPropose, Entries: []*pb.Entry{{}}})
@@ -946,7 +934,7 @@ func TestHeartbeatUpdateCommit2AB(t *testing.T) {
 	}
 }
 
-// tests the output of the state machine when receiving MessageType_MsgBeat
+// 测试接收 MsgBeat 时状态机的输出
 func TestRecvMessageType_MsgBeat2AA(t *testing.T) {
 	tests := []struct {
 		state StateType
@@ -1558,9 +1546,8 @@ func entsWithConfig(configFunc func(*Config), id uint64, terms ...uint64) *Raft 
 	return sm
 }
 
-// votedWithConfig creates a raft state machine with Vote and Term set
-// to the given value but no log entries (indicating that it voted in
-// the given term but has not received any logs).
+// votedWithConfig 创建一个 Raft 状态机，设置 Vote 和 Term 为给定值，
+// 但没有日志条目（表示该节点在给定任期投了票但未收到任何日志）。
 func votedWithConfig(configFunc func(*Config), id, vote, term uint64) *Raft {
 	storage := NewMemoryStorage()
 	storage.SetHardState(pb.HardState{Vote: vote, Term: term})
@@ -1584,16 +1571,16 @@ type network struct {
 	msgHook func(pb.Message) bool
 }
 
-// newNetwork initializes a network from peers.
-// A nil node will be replaced with a new *stateMachine.
-// A *stateMachine will get its k, id.
-// When using stateMachine, the address list is always [1, n].
+// newNetwork 从节点列表初始化网络。
+// nil 节点将被替换为新的 *stateMachine。
+// *stateMachine 将获取其 k 和 id。
+// 使用 stateMachine 时，地址列表始终为 [1, n]。
 func newNetwork(peers ...stateMachine) *network {
 	return newNetworkWithConfig(nil, peers...)
 }
 
-// newNetworkWithConfig is like newNetwork but calls the given func to
-// modify the configuration of any state machines it creates.
+// newNetworkWithConfig 类似 newNetwork，但会调用给定的函数
+// 来修改其创建的任何状态机的配置。
 func newNetworkWithConfig(configFunc func(*Config), peers ...stateMachine) *network {
 	size := len(peers)
 	peerAddrs := idsBySize(size)
