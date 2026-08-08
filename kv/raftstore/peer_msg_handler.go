@@ -6,10 +6,13 @@ import (
 
 	"github.com/Connor1996/badger/y"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/message"
+	"github.com/pingcap-incubator/tinykv/kv/raftstore/meta"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/runner"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/snap"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/util"
+	"github.com/pingcap-incubator/tinykv/kv/util/engine_util"
 	"github.com/pingcap-incubator/tinykv/log"
+	"github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/metapb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/raft_cmdpb"
 	rspb "github.com/pingcap-incubator/tinykv/proto/pkg/raft_serverpb"
@@ -43,6 +46,109 @@ func (d *peerMsgHandler) HandleRaftReady() {
 		return
 	}
 	// Your Code Here (2B).
+	if !d.RaftGroup.HasReady() {
+		return
+	}
+
+	rd := d.RaftGroup.Ready()
+
+	// 1. 持久化日志条目和硬状态
+	if _, err := d.peerStorage.SaveReadyState(&rd); err != nil {
+		panic(err)
+	}
+
+	// 2. 发送 Raft 消息给其他节点
+	if len(rd.Messages) > 0 {
+		d.Send(d.ctx.trans, rd.Messages)
+	}
+
+	// 3. 应用已提交条目到状态机
+	if len(rd.CommittedEntries) > 0 {
+		kvWB := new(engine_util.WriteBatch)
+		for _, entry := range rd.CommittedEntries {
+			// 跳过 noop 条目（Data 为空）
+			if entry.Data == nil || len(entry.Data) == 0 {
+				d.peerStorage.applyState.AppliedIndex = entry.Index
+				continue
+			}
+
+			var cmd raft_cmdpb.RaftCmdRequest
+			if err := cmd.Unmarshal(entry.Data); err != nil {
+				continue
+			}
+
+			resp := newCmdResp()
+			if cmd.AdminRequest != nil {
+				// admin 命令（2C 中实现 CompactLog 等）
+				resp = d.processAdminRequest(&cmd, kvWB, entry)
+			} else if len(cmd.Requests) > 0 {
+				// 普通 KV 命令
+				for _, req := range cmd.Requests {
+					switch req.CmdType {
+					case raft_cmdpb.CmdType_Put:
+						kvWB.SetCF(req.Put.Cf, req.Put.Key, req.Put.Value)
+						resp.Responses = append(resp.Responses, &raft_cmdpb.Response{CmdType: raft_cmdpb.CmdType_Put})
+					case raft_cmdpb.CmdType_Delete:
+						kvWB.DeleteCF(req.Delete.Cf, req.Delete.Key)
+						resp.Responses = append(resp.Responses, &raft_cmdpb.Response{CmdType: raft_cmdpb.CmdType_Delete})
+					case raft_cmdpb.CmdType_Get:
+						val, err := engine_util.GetCF(d.ctx.engine.Kv, req.Get.Cf, req.Get.Key)
+						var getResp *raft_cmdpb.GetResponse
+						if err != nil {
+							getResp = &raft_cmdpb.GetResponse{}
+						} else {
+							getResp = &raft_cmdpb.GetResponse{Value: val}
+						}
+						resp.Responses = append(resp.Responses, &raft_cmdpb.Response{
+							CmdType: raft_cmdpb.CmdType_Get,
+							Get:     getResp,
+						})
+					case raft_cmdpb.CmdType_Snap:
+						resp.Responses = append(resp.Responses, &raft_cmdpb.Response{
+							CmdType: raft_cmdpb.CmdType_Snap,
+							Snap:    &raft_cmdpb.SnapResponse{Region: d.Region()},
+						})
+						// 找到 callback 并设置 Txn 用于快照读
+						for _, p := range d.proposals {
+							if p.index == entry.Index && p.term == entry.Term {
+								p.cb.Txn = d.ctx.engine.Kv.NewTransaction(false)
+								break
+							}
+						}
+					}
+				}
+			}
+
+			// 通知 proposal callback
+			d.notifyProposal(entry.Index, entry.Term, resp)
+		}
+
+		// 清理已提交但未匹配的旧 proposal（日志被覆盖的情况）
+		lastCommitIdx := rd.CommittedEntries[len(rd.CommittedEntries)-1].Index
+		remained := make([]*proposal, 0)
+		for _, p := range d.proposals {
+			if p.index <= lastCommitIdx {
+				NotifyStaleReq(p.term, p.cb)
+			} else {
+				remained = append(remained, p)
+			}
+		}
+		d.proposals = remained
+
+		// 持久化 KV 修改和 applied index
+		d.peerStorage.applyState.AppliedIndex = lastCommitIdx
+		applyWB := new(engine_util.WriteBatch)
+		applyWB.SetMeta(meta.ApplyStateKey(d.regionId), d.peerStorage.applyState)
+		if err := applyWB.WriteToDB(d.ctx.engine.Kv); err != nil {
+			panic(err)
+		}
+		if err := kvWB.WriteToDB(d.ctx.engine.Kv); err != nil {
+			panic(err)
+		}
+	}
+
+	// 4. 通知 Raft 本轮处理已完成
+	d.RaftGroup.Advance(rd)
 }
 
 func (d *peerMsgHandler) HandleMsg(msg message.Msg) {
@@ -114,6 +220,25 @@ func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *
 		return
 	}
 	// Your Code Here (2B).
+	data, err := msg.Marshal()
+	if err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+
+	if err := d.RaftGroup.Propose(data); err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+
+	// 记录这次提案：用 commit 后 apply 时通过 index 找回 callback
+	idx := d.RaftGroup.Raft.RaftLog.LastIndex()
+	term := d.Term()
+	d.proposals = append(d.proposals, &proposal{
+		index: idx,
+		term:  term,
+		cb:    cb,
+	})
 }
 
 func (d *peerMsgHandler) onTick() {
@@ -570,4 +695,21 @@ func newCompactLogRequest(regionID uint64, peer *metapb.Peer, compactIndex, comp
 		},
 	}
 	return req
+}
+
+// processAdminRequest 处理 admin 命令（2C 中扩展）
+func (d *peerMsgHandler) processAdminRequest(cmd *raft_cmdpb.RaftCmdRequest, kvWB *engine_util.WriteBatch, entry eraftpb.Entry) *raft_cmdpb.RaftCmdResponse {
+	return newCmdResp()
+}
+
+// notifyProposal 找到匹配的 proposal 并通过 callback 返回响应
+func (d *peerMsgHandler) notifyProposal(idx, term uint64, resp *raft_cmdpb.RaftCmdResponse) {
+	for i, p := range d.proposals {
+		if p.index == idx && p.term == term {
+			p.cb.Done(resp)
+			// 删除已处理的 proposal
+			d.proposals = append(d.proposals[:i], d.proposals[i+1:]...)
+			return
+		}
+	}
 }

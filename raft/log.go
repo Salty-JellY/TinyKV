@@ -140,6 +140,9 @@ func (l *RaftLog) nextEnts() (ents []pb.Entry) {
 	if limit > uint64(len(l.entries)) {
 		limit = uint64(len(l.entries))
 	}
+		if offset > limit {
+			return []pb.Entry{}
+		}
 	return l.entries[offset:limit]
 }
 
